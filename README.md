@@ -9,8 +9,8 @@ This project is a Spring Boot application that provides a search API for a libra
 I strategically selected **PostgreSQL 17** to serve as both the primary system of record and the search engine. This decision invalidates the need for a separate search infrastructure (like Elasticsearch) for this scale, significantly reducing operational complexity and cost.
 
 #### Rationale
-- **Hybrid Capability**: PostgreSQL's native support for **Full-Text Search** (via `tsvector` and `GIN` indexes) provides "good enough" relevance and sub-millisecond query performance for datasets under 10M records. This allows me to avoid the "dual-write" problem of syncing a primary DB with a search index.
-- **ACID Compliance**: Unlike many NoSQL alternatives, PostgreSQL guarantees strict ACID compliance. For a library system, transactional integrity (e.g., ensuring a book isn't checked out by two people simultaneously) is non-negotiable.
+- **Hybrid Capability**: PostgreSQL provides full-text search through `tsvector` and GIN indexes. Keeping search in the same database avoids a separate search service and index synchronization. Latency depends on the data, query, hardware, and load; this repository does not establish a measured latency or dataset-size guarantee.
+- **ACID Compliance**: PostgreSQL transactions support consistent updates during data import. This project provides book search; it does not implement book checkout or lending.
 - **Relational Integrity with Flexibility**: I leverage the relational model for strict consistency on metadata (Books <-> Authors) while utilizing PostgreSQL's extensibility (Triggers/Functions) to handle derived data like search vectors automatically.
 - **Schema Design with Normalization**:
     - **Authors & Books**: Decoupled into `3NF` (Third Normal Form) to prevent data anomalies. A book can have multiple authors, and an author can write multiple books; a many-to-many relationship `books_authors` correctly models this reality while enabling efficient JOINs.
