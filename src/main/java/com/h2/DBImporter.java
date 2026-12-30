@@ -31,50 +31,19 @@ import com.opencsv.CSVReaderBuilder;
 import com.opencsv.exceptions.CsvValidationException;
 
 /**
- * <ul>
- * <li><strong>Batch Processing:</strong> Instead of inserting records one by
- * one (which requires a network round-trip for every row),
- * we group them into batches (e.g., 1000 at a time). This reduces network
- * overhead by ~1000x.</li>
- * <li><strong>Transaction Management (ACID):</strong> We purposefully disable
- * auto-commit (`conn.setAutoCommit(false)`).
- * We only `commit()` when a batch is successfully processed. If an error
- * occurs, we `rollback()` the batch in progress; batches already committed
- * stay, and re-running the import is safe thanks to `ON CONFLICT DO NOTHING`.</li>
- * <li><strong>Structured Logging (SLF4J):</strong> We avoid
- * `System.out.println`. Loggers allow us to control output verbosity
- * (INFO vs DEBUG vs ERROR) and format logs with timestamps automatically, which
- * is critical for debugging in production.</li>
- * <li><strong>Configuration Object:</strong> We don't hardcode credentials
- * inline. We wrap them in a `Config` record
- * initialized from Environment Variables. This adheres to the "Twelve-Factor
- * App" methodology for cloud-native apps.</li>
- * </ul>
+ * Downloads the books CSV and loads it into PostgreSQL in batches.
+ * Batches are committed as they go, and re-running is safe.
  */
 public class DBImporter {
 
     private static final Logger logger = LoggerFactory.getLogger(DBImporter.class);
 
-    // BATCH_SIZE: Balancing memory usage vs performance.
-    // Too small = too many network trips. Too large = OutOfMemoryError or
-    // transaction timeouts.
+    // Larger batches mean fewer round-trips but more memory and longer transactions.
     private static final int BATCH_SIZE = 1000;
 
-    /**
-     * Infrastructure Configuration Pattern.
-     * <p>
-     * <strong>Why?</strong>
-     * Separating configuration from logic makes the code testable (we can pass mock
-     * configs)
-     * and secure (we don't commit secrets to git).
-     */
     private record Config(String dbUrl, String dbUser, String dbPassword, String csvUrl) {
         static Config fromEnv() {
-            // SECURITY BEST PRACTICE:
-            // Never hardcode defaults for secrets (like passwords) in source code.
-            // If the environment variable is missing, we must fail fast to alert the
-            // operator.
-
+            // No defaults for credentials: fail fast if one is missing.
             String dbName = getEnvOrThrow("POSTGRES_DB");
             String dbUser = getEnvOrThrow("POSTGRES_USER");
             String dbPass = getEnvOrThrow("POSTGRES_PASSWORD");
@@ -102,9 +71,6 @@ public class DBImporter {
         Config config = Config.fromEnv();
 
         try {
-            // Step 1: Fetch and Parse CSV
-            // We separate "fetching" from "persisting" to adhere to Single Responsibility
-            // Principle (SRP).
             logger.info("Downloading and Parsing CSV from: {}", config.csvUrl);
             List<String[]> records = fetchAndParseCsv(config.csvUrl);
             logger.info("Successfully parsed {} records from CSV.", records.size());
@@ -114,10 +80,6 @@ public class DBImporter {
                 return;
             }
 
-            // Step 2: Persist to Database
-            // Try-with-resources: Ensures the Connection is *always* closed, even if the
-            // app crashes.
-            // This prevents "Connection Leaks" which can freeze a production database.
             logger.info("Connecting to database: {}", config.dbUrl);
             try (Connection conn = DriverManager.getConnection(config.dbUrl, config.dbUser, config.dbPassword)) {
                 persistData(conn, records);
@@ -127,8 +89,6 @@ public class DBImporter {
             logger.info("Data Import Completed Successfully in {} ms.", duration);
 
         } catch (Exception e) {
-            // We catch generic Exception at the top level to ensure we log a FATAL error
-            // before the process dies.
             logger.error("Critical Failure during Data Import", e);
             System.exit(1);
         }
@@ -137,15 +97,14 @@ public class DBImporter {
     private static List<String[]> fetchAndParseCsv(String csvUrl) throws IOException, CsvValidationException {
         URI uri = URI.create(csvUrl);
         HttpURLConnection conn = (HttpURLConnection) uri.toURL().openConnection();
-        conn.setConnectTimeout(5000); // Fail fast: Don't hang forever if the network is down.
+        conn.setConnectTimeout(5000);
         conn.setReadTimeout(10000);
 
-        // Handling Redirects (HTTP 301/302) manually if needed guarantees robustness.
         if (conn.getResponseCode() >= 300 && conn.getResponseCode() < 400) {
             String location = conn.getHeaderField("Location");
             if (location != null) {
                 logger.debug("Redirecting to: {}", location);
-                return fetchAndParseCsv(location); // Recursion
+                return fetchAndParseCsv(location);
             }
         }
 
@@ -153,8 +112,6 @@ public class DBImporter {
                 BufferedReader reader = new BufferedReader(new InputStreamReader(inputStream))) {
 
             CSVParser parser = new CSVParserBuilder().withSeparator(',').build();
-            // We use OpenCSV instead of manual string splitting because CSVs are complex
-            // (e.g., quoted values like "Book Title, The" containing commas).
             try (CSVReader csvReader = new CSVReaderBuilder(reader).withCSVParser(parser).build()) {
                 List<String[]> records = new ArrayList<>();
                 String[] line;
@@ -168,19 +125,12 @@ public class DBImporter {
 
     // Package-private so tests can run it against a throwaway database.
     static void persistData(Connection conn, List<String[]> records) throws SQLException {
-        // DISABLING AUTO-COMMIT is the first step of a Transaction.
-        // It tells the DB: "Don't save anything until I explicitly say commit()".
         conn.setAutoCommit(false);
 
-        // SQL Injection Protection: ALWAYS use PreparedStatement.
-        // Never concatenate strings like "INSERT ... VALUES ('" + val + "')".
-        // PreparedStatement treats inputs strictly as data, not executable code.
         final String INSERT_AUTHOR = "INSERT INTO authors (name) VALUES (?) ON CONFLICT (name) DO NOTHING";
         final String SELECT_AUTHOR = "SELECT author_id FROM authors WHERE name = ?";
 
-        // We use ON CONFLICT DO NOTHING (Idempotency).
-        // This allows us to run the import script 100 times without duplicating data or
-        // crashing.
+        // ON CONFLICT DO NOTHING makes re-running the import safe.
         final String INSERT_BOOK_CLEAN = "INSERT INTO books (book_id, title, rating, description, language, isbn, book_format, edition, pages, publisher, publish_date, first_publish_date, liked_percent, price) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (book_id) DO NOTHING";
         final String INSERT_BOOK_AUTHOR = "INSERT INTO books_authors (book_id, author_id) VALUES (?, ?) ON CONFLICT DO NOTHING";
 
@@ -192,15 +142,12 @@ public class DBImporter {
             String[] header = records.get(0);
             Map<String, Integer> map = buildHeaderMap(header);
 
-            // SubList view is efficient; it doesn't copy the underlying array.
             List<String[]> dataRows = records.subList(1, records.size());
 
             int count = 0;
             int skipped = 0;
 
             logger.info("Phase 1: Syncing Authors...");
-            // We sync authors first so we have the Foreign Keys (author_id) ready for the
-            // join table.
             Map<String, Integer> authorCache = syncAuthors(conn, dataRows, map, authorStmt, selectAuthorStmt);
 
             logger.info("Phase 2: Syncing Books and Relationships...");
@@ -220,10 +167,6 @@ public class DBImporter {
                 String authorName = record[map.get("author")];
                 Integer authorId = authorCache.get(authorName);
 
-                // --- BATCHING ---
-                // Instead of executing the query immediately, we add it to a local buffer.
-
-                // Book Data
                 bookStmt.setLong(1, bookId);
                 bookStmt.setString(2, record[map.get("title")]);
                 bookStmt.setBigDecimal(3, parseBigDecimalSafe(record[map.get("rating")]));
@@ -239,25 +182,22 @@ public class DBImporter {
 
                 bookStmt.setBigDecimal(13, parseBigDecimalSafe(record[map.get("likedPercent")]));
                 bookStmt.setBigDecimal(14, parseBigDecimalSafe(record[map.get("price")]));
-                bookStmt.addBatch(); // Add to buffer
+                bookStmt.addBatch();
 
-                // Relationship Data
                 if (authorId != null) {
                     bookAuthorStmt.setLong(1, bookId);
                     bookAuthorStmt.setInt(2, authorId);
-                    bookAuthorStmt.addBatch(); // Add to buffer
+                    bookAuthorStmt.addBatch();
                 }
 
-                // Flush the buffer to the DB every BATCH_SIZE records.
                 if (++count % BATCH_SIZE == 0) {
-                    bookStmt.executeBatch(); // Send all books in one network packet
-                    bookAuthorStmt.executeBatch(); // Send all relationships in one packet
-                    conn.commit(); // Save progress. If crash happens later, these 1000 are safe.
+                    bookStmt.executeBatch();
+                    bookAuthorStmt.executeBatch();
+                    conn.commit(); // Committed batches survive a later failure.
                     logger.info("Processed {} records...", count);
                 }
             }
 
-            // Flush any remaining records (e.g. if total is 2005, flush the last 5).
             bookStmt.executeBatch();
             bookAuthorStmt.executeBatch();
             conn.commit();
@@ -271,15 +211,12 @@ public class DBImporter {
             logger.error("Transaction Rolled Back due to error", e);
             throw e;
         } finally {
-            // Always return connection to "default" state before closing/returning to pool.
             conn.setAutoCommit(true);
         }
     }
 
     private static Map<String, Integer> syncAuthors(Connection conn, List<String[]> rows, Map<String, Integer> map,
             PreparedStatement insertStmt, PreparedStatement selectStmt) throws SQLException {
-        // Caching: We keep authors in memory to avoid querying the DB 20,000 times for
-        // the same 50 authors.
         Map<String, Integer> cache = new HashMap<>();
 
         for (String[] row : rows) {
@@ -288,16 +225,13 @@ public class DBImporter {
                 continue;
 
             if (!cache.containsKey(name)) {
-                // Check DB
                 selectStmt.setString(1, name);
                 try (ResultSet rs = selectStmt.executeQuery()) {
                     if (rs.next()) {
                         cache.put(name, rs.getInt(1));
                     } else {
-                        // Insert new
                         insertStmt.setString(1, name);
                         insertStmt.executeUpdate();
-                        // Retrieve the auto-generated ID
                         selectStmt.setString(1, name);
                         try (ResultSet rs2 = selectStmt.executeQuery()) {
                             if (rs2.next())
@@ -318,9 +252,6 @@ public class DBImporter {
         return map;
     }
 
-    // --- Safe Parsing Utilities ---
-    // Why? Data is dirty. "N/A", "", or "null" strings will crash
-    // Integer.parseInt() and friends.
     // Missing or unparseable values become null (SQL NULL), never 0: a price or page count of 0
     // would look like real data.
 
